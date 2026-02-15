@@ -37,6 +37,8 @@ export class WhatsAppChannel implements Channel {
   private outgoingQueue: Array<{ jid: string; text: string }> = [];
   private flushing = false;
   private groupSyncTimerStarted = false;
+  private reconnecting = false;
+  private reconnectAttempts = 0;
 
   private opts: WhatsAppChannelOpts;
 
@@ -86,21 +88,15 @@ export class WhatsAppChannel implements Channel {
         logger.info({ reason, shouldReconnect, queuedMessages: this.outgoingQueue.length }, 'Connection closed');
 
         if (shouldReconnect) {
-          logger.info('Reconnecting...');
-          this.connectInternal().catch((err) => {
-            logger.error({ err }, 'Failed to reconnect, retrying in 5s');
-            setTimeout(() => {
-              this.connectInternal().catch((err2) => {
-                logger.error({ err: err2 }, 'Reconnection retry failed');
-              });
-            }, 5000);
-          });
+          this.scheduleReconnect();
         } else {
           logger.info('Logged out. Run /setup to re-authenticate.');
           process.exit(0);
         }
       } else if (connection === 'open') {
         this.connected = true;
+        this.reconnecting = false;
+        this.reconnectAttempts = 0;
         logger.info('Connected to WhatsApp');
 
         // Build LID to phone mapping from auth state for self-chat translation
@@ -255,6 +251,30 @@ export class WhatsAppChannel implements Channel {
     } catch (err) {
       logger.error({ err }, 'Failed to sync group metadata');
     }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnecting) {
+      logger.debug('Reconnection already scheduled, skipping');
+      return;
+    }
+    this.reconnecting = true;
+    this.reconnectAttempts++;
+
+    // Exponential backoff: 1s, 2s, 4s, 8s, 16s, max 30s
+    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), 30000);
+    logger.info({ attempt: this.reconnectAttempts, delayMs: delay }, 'Scheduling reconnect');
+
+    setTimeout(() => {
+      // Clean up old socket to prevent handler accumulation
+      try { this.sock?.end(undefined); } catch { /* ignore */ }
+
+      this.reconnecting = false;
+      this.connectInternal().catch((err) => {
+        logger.error({ err, attempt: this.reconnectAttempts }, 'Reconnect failed');
+        this.scheduleReconnect();
+      });
+    }, delay);
   }
 
   private async translateJid(jid: string): Promise<string> {

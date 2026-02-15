@@ -209,6 +209,44 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   return true;
 }
 
+// Max session transcript size before auto-rotation (1 MB)
+const MAX_SESSION_SIZE = 1 * 1024 * 1024;
+
+/**
+ * Check if a session transcript is too large to resume.
+ * Returns the session ID if valid, undefined to start fresh.
+ */
+function getValidSessionId(groupFolder: string): string | undefined {
+  const sessionId = sessions[groupFolder];
+  if (!sessionId) return undefined;
+
+  const transcriptPath = path.join(
+    DATA_DIR,
+    'sessions',
+    groupFolder,
+    '.claude',
+    'projects',
+    '-workspace-group',
+    `${sessionId}.jsonl`,
+  );
+
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (stat.size > MAX_SESSION_SIZE) {
+      logger.info(
+        { groupFolder, sessionId, sizeMB: (stat.size / 1024 / 1024).toFixed(1) },
+        'Session transcript too large, starting fresh session',
+      );
+      return undefined;
+    }
+  } catch {
+    // File doesn't exist or can't be read — start fresh
+    return undefined;
+  }
+
+  return sessionId;
+}
+
 async function runAgent(
   group: RegisteredGroup,
   prompt: string,
@@ -216,7 +254,7 @@ async function runAgent(
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<'success' | 'error'> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
-  const sessionId = sessions[group.folder];
+  const sessionId = getValidSessionId(group.folder);
 
   // Update tasks snapshot for container to read (filtered by group)
   const tasks = getAllTasks();
